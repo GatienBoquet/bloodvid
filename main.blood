@@ -1,0 +1,477 @@
+namespace bloodvid
+
+// bloodvid: a 30-second vertical explainer on the Blood language, rendered
+// and encoded entirely by this program: no ffmpeg, no Python, no browser.
+//
+// usage: bloodvid [OUT.mp4] [FONTS_DIR]
+//
+// The design is a list of items (text, rounded boxes, drops). Each item is
+// revealed by a wipe or typed out, so every frame only touches the few
+// 16x16 blocks that changed, and the encoder only writes those blocks.
+
+pub const BG: u32 = 0x0B080A
+pub const CARD: u32 = 0x181215
+pub const LINE: u32 = 0x42282E
+pub const RED: u32 = 0xE82638
+pub const WHITE: u32 = 0xF6F0F0
+pub const GREY: u32 = 0x9E9296
+pub const DIM: u32 = 0x685E62
+pub const GREEN: u32 = 0x7ED394
+pub const AMBER: u32 = 0xF0BE6E
+pub const TRACK: u32 = 0x281E21
+
+pub const FRAMES: u64 = 900
+pub const SCENE_FRAMES: u64 = 180
+pub const MONO_ADV: f64 = 0.60205
+
+// Font files, looked up in the fonts directory (index = the `font` number of an item).
+pub const FONT_BOLD: str = "FiraSans-Bold.ttf"
+pub const FONT_MED: str = "FiraSans-Medium.ttf"
+pub const FONT_MONO: str = "DejaVuSansMono.ttf"
+pub const FONT_MONOB: str = "DejaVuSansMono-Bold.ttf"
+
+// kind: 0 text, 1 rounded box, 2 drop
+// mode: 0 wipe right, 1 wipe down, 2 typed, 3 drawn by hand
+// anchor: 0 left, 1 centre, 2 right
+pub struct Item {
+    scene: u64,
+    kind: u64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    bx: i64,
+    by: i64,
+    r: i64,
+    sw: i64,
+    col: u32,
+    col2: u32,
+    t0: f64,
+    dur: f64,
+    mode: u64,
+    step: f64,
+    n: u64,
+    font: u64,
+    size: u64,
+    anchor: u64,
+    text: str,
+    p0: u64,
+    pn: u64,
+    base: i64,
+    g: u64,
+    prev: i64,
+    done: bool,
+}
+
+fn Item.blank() -> Item {
+    Item {
+        scene: 0, kind: 0, x: 0, y: 0, w: 0, h: 0, bx: 0, by: 0, r: 0, sw: 0, col: 0, col2: 0,
+        t0: 0.0, dur: 0.0, mode: 0, step: 0.0, n: 0, font: 0, size: 0, anchor: 0, text: "",
+        p0: 0, pn: 0, base: 0, g: 0, prev: 0 - BIG, done: false,
+    }
+}
+
+fn txt(mut v: Vec<Item>, sc: u64, font: u64, size: u64, x: i64, y: i64, anchor: u64, col: u32, t0: f64, dur: f64, s: str) {
+    v.push(Item { scene: sc, kind: 0, font, size, x, y, anchor, col, t0, dur, text: s.clone(), ..Item.blank() })
+}
+
+fn card(mut v: Vec<Item>, sc: u64, x: i64, y: i64, w: i64, h: i64, r: i64, fill: u32, stroke: u32, sw: i64, t0: f64, dur: f64) {
+    v.push(Item { scene: sc, kind: 1, x, y, w, h, r, col: fill, col2: stroke, sw, t0, dur, ..Item.blank() })
+}
+
+fn blob(mut v: Vec<Item>, sc: u64, cx: i64, cy: i64, r: i64, col: u32, t0: f64, dur: f64, mode: u64) {
+    v.push(Item { scene: sc, kind: 2, x: cx, y: cy, r, col, t0, dur, mode, ..Item.blank() })
+}
+
+// Types coloured segments of monospace text one after another.
+pub struct Typer {
+    sc: u64,
+    font: u64,
+    size: u64,
+    x0: f64,
+    x: f64,
+    y: i64,
+    t: f64,
+    cps: f64,
+}
+
+fn Typer.seg(mut ty: Typer, mut v: Vec<Item>, col: u32, s: str) {
+    let n: u64 = 0
+    for _c in s.chars() { n = n + 1 }
+    let adv = ty.size.to_f64() * MONO_ADV
+    let dur = n.to_f64() / ty.cps
+    v.push(Item {
+        scene: ty.sc, kind: 0, font: ty.font, size: ty.size, x: std.f64.round(ty.x).to_i64(), y: ty.y,
+        col, t0: ty.t, dur, mode: 2, step: adv, n, text: s.clone(), ..Item.blank()
+    })
+    ty.x = ty.x + n.to_f64() * adv
+    ty.t = ty.t + dur
+}
+
+fn Typer.line(mut ty: Typer, y: i64) {
+    ty.x = ty.x0
+    ty.y = y
+}
+
+fn chrome(mut v: Vec<Item>, sc: u64, label: str) {
+    blob(mut v, sc, 74, 122, 13, RED, 0.0, 0.0, 0)
+    txt(mut v, sc, 0, 34, 100, 96, 0, WHITE, 0.0, 0.0, "BLOOD")
+    txt(mut v, sc, 2, 30, 1020, 98, 2, DIM, 0.0, 0.0, label)
+    card(mut v, sc, 60, 1840, 960, 6, 3, TRACK, TRACK, 0, 0.0, 0.0)
+}
+
+fn pill(mut v: Vec<Item>, sc: u64, y: i64, t: f64, s: str) {
+    let w = std.f64.round(s.len().to_f64() * 38.0 * MONO_ADV).to_i64() + 72
+    card(mut v, sc, 540 - w / 2, y, w, 72, 36, BG, RED, 3, t, 0.3)
+    txt(mut v, sc, 2, 38, 540, y + 14, 1, WHITE, t + 0.15, 0.3, s)
+}
+
+fn row(mut v: Vec<Item>, y: i64, t: f64, kw: str, label: str) {
+    card(mut v, 1, 60, y, 960, 164, 28, CARD, LINE, 2, t, 0.35)
+    let ty = Typer { sc: 1, font: 3, size: 54, x0: 104.0, x: 104.0, y: y + 50, t: t + 0.35, cps: 40.0 }
+    ty.seg(mut v, WHITE, "f(")
+    if kw.len() > 0 {
+        ty.seg(mut v, RED, kw)
+        ty.seg(mut v, WHITE, " x)")
+    } else {
+        ty.seg(mut v, WHITE, "x)")
+    }
+    txt(mut v, 1, 1, 40, 976, y + 58, 2, GREY, t + 0.5, 0.35, label)
+}
+
+fn legend(mut v: Vec<Item>, y: i64, t: f64, kw: str, label: str) {
+    txt(mut v, 2, 3, 42, 60, y, 0, RED, t, 0.25, kw)
+    txt(mut v, 2, 1, 40, 290, y + 4, 0, GREY, t + 0.1, 0.35, label)
+}
+
+fn bullet(mut v: Vec<Item>, y: i64, t: f64, s: str) {
+    blob(mut v, 4, 78, y + 32, 11, RED, t, 0.0, 0)
+    txt(mut v, 4, 1, 40, 116, y, 0, WHITE, t + 0.05, 0.4, s)
+}
+
+@derive(Copy)
+pub struct Meta {
+    counter: u64,
+    unit: u64,
+}
+
+// The whole video. Times are seconds from the start of each 6-second scene.
+fn build(mut v: Vec<Item>) -> Meta {
+    // 1. Title
+    chrome(mut v, 0, "01 / 05")
+    blob(mut v, 0, 540, 590, 62, RED, 0.2, 0.5, 1)
+    txt(mut v, 0, 0, 300, 540, 660, 1, WHITE, 0.7, 0.6, "Blood")
+    txt(mut v, 0, 1, 62, 540, 1070, 1, WHITE, 1.6, 0.45, "\u{201C}A stupidly fast language")
+    txt(mut v, 0, 1, 62, 540, 1146, 1, WHITE, 1.8, 0.45, "for building anything.\u{201D}")
+    txt(mut v, 0, 1, 34, 540, 1244, 1, DIM, 2.2, 0.3, "\u{2014} the project README")
+    pill(mut v, 0, 1370, 2.6, "systems language")
+    pill(mut v, 0, 1466, 3.0, "native + WebAssembly")
+    pill(mut v, 0, 1562, 3.4, "by Anomaly")
+
+    // 2. Memory
+    chrome(mut v, 1, "02 / 05")
+    txt(mut v, 1, 3, 32, 60, 250, 0, RED, 0.2, 0.3, "MEMORY")
+    txt(mut v, 1, 0, 92, 60, 310, 0, WHITE, 0.35, 0.45, "One owner.")
+    txt(mut v, 1, 0, 92, 60, 410, 0, WHITE, 0.5, 0.45, "No GC.")
+    txt(mut v, 1, 0, 92, 60, 510, 0, WHITE, 0.65, 0.45, "No lifetime syntax.")
+    row(mut v, 800, 1.5, "", "read-only borrow")
+    row(mut v, 1000, 2.3, "mut", "exclusive, mutable")
+    row(mut v, 1200, 3.1, "move", "ownership moves")
+    txt(mut v, 1, 1, 40, 60, 1450, 0, GREY, 4.0, 0.45, "The call site says how a value is passed.")
+    txt(mut v, 1, 1, 40, 60, 1506, 0, GREY, 4.15, 0.45, "The compiler checks ownership at compile time.")
+
+    // 3. Effects
+    chrome(mut v, 2, "03 / 05")
+    txt(mut v, 2, 3, 32, 60, 250, 0, RED, 0.2, 0.3, "EFFECTS")
+    txt(mut v, 2, 0, 92, 60, 310, 0, WHITE, 0.35, 0.45, "Side effects live")
+    txt(mut v, 2, 0, 92, 60, 410, 0, WHITE, 0.5, 0.45, "in the signature.")
+    card(mut v, 2, 50, 760, 980, 420, 28, CARD, LINE, 2, 1.0, 0.35)
+    txt(mut v, 2, 1, 30, 60, 1196, 0, DIM, 1.2, 0.3, "abridged from the README")
+    let c = Typer { sc: 2, font: 2, size: 38, x0: 88.0, x: 88.0, y: 796, t: 1.4, cps: 55.0 }
+    c.seg(mut v, RED, "fn ")
+    c.seg(mut v, WHITE, "page_size")
+    c.seg(mut v, GREY, "() -> ")
+    c.seg(mut v, AMBER, "u64")
+    c.line(854)
+    c.seg(mut v, RED, "    needs")
+    c.seg(mut v, GREY, " { ")
+    c.seg(mut v, GREEN, "std.sys.Fs")
+    c.seg(mut v, GREY, " } {")
+    c.line(912)
+    c.seg(mut v, GREY, "  std.sys.Fs.")
+    c.seg(mut v, WHITE, "read_text")
+    c.seg(mut v, GREY, "(")
+    c.seg(mut v, AMBER, "\"page_size.txt\"")
+    c.seg(mut v, GREY, ")")
+    c.line(970)
+    c.seg(mut v, RED, "      ?? ")
+    c.seg(mut v, AMBER, "\"\"")
+    c.line(1028)
+    c.seg(mut v, DIM, "  \u{2026}")
+    c.line(1086)
+    c.seg(mut v, GREY, "}")
+    legend(mut v, 1300, 3.6, "needs", "declares what a function touches")
+    legend(mut v, 1400, 4.1, "provide", "tests swap in std.sys.MemFs")
+    legend(mut v, 1500, 4.6, "??", "supplies a default value")
+
+    // 4. Numbers
+    chrome(mut v, 3, "04 / 05")
+    txt(mut v, 3, 3, 32, 60, 250, 0, RED, 0.2, 0.3, "NUMBERS")
+    txt(mut v, 3, 0, 92, 60, 310, 0, WHITE, 0.35, 0.45, "What the repo reports.")
+    card(mut v, 3, 60, 620, 960, 470, 28, CARD, LINE, 2, 1.0, 0.35)
+    let counter = v.len()
+    for k in 0..=12u64 {
+        let q = 1.0 - k.to_f64() / 12.0
+        let tenths = std.f64.round(2.0 + 28.0 * q * q * q).to_u64()
+        v.push(Item {
+            scene: 3, kind: 0, font: 0, size: 190, x: 104, y: 650, col: RED, mode: 3,
+            text: "${tenths / 10}.${tenths % 10}", ..Item.blank()
+        })
+    }
+    let unit = v.len()
+    txt(mut v, 3, 0, 190, 104, 650, 0, RED, 1.3, 0.2, "s")
+    txt(mut v, 3, 1, 40, 104, 880, 0, WHITE, 1.9, 0.45, "to re-check a one-line change to a compiler")
+    txt(mut v, 3, 1, 40, 104, 932, 0, WHITE, 2.05, 0.45, "function, in Blood\u{2019}s own 3.6 million lines")
+    card(mut v, 3, 60, 1130, 960, 440, 28, CARD, LINE, 2, 2.8, 0.35)
+    txt(mut v, 3, 0, 130, 104, 1156, 0, RED, 3.1, 0.45, "25\u{2013}27%")
+    txt(mut v, 3, 1, 38, 976, 1222, 2, WHITE, 3.3, 0.35, "smaller .wasm (gzip)")
+    txt(mut v, 3, 2, 34, 104, 1364, 0, GREY, 3.4, 0.2, "Rust")
+    card(mut v, 3, 250, 1360, 726, 48, 10, DIM, DIM, 0, 3.5, 0.9)
+    txt(mut v, 3, 2, 34, 104, 1450, 0, GREY, 3.6, 0.2, "Blood")
+    card(mut v, 3, 250, 1446, 537, 48, 10, RED, RED, 0, 3.7, 0.9)
+    txt(mut v, 3, 1, 32, 60, 1610, 0, DIM, 4.2, 0.45, "The project\u{2019}s own figures, not independently verified.")
+    txt(mut v, 3, 1, 32, 60, 1654, 0, DIM, 4.35, 0.45, "No runtime-speed benchmarks published.")
+
+    // 5. Status
+    chrome(mut v, 4, "05 / 05")
+    txt(mut v, 4, 3, 32, 60, 250, 0, RED, 0.2, 0.3, "STATUS")
+    txt(mut v, 4, 0, 92, 60, 310, 0, WHITE, 0.35, 0.45, "Early days.")
+    bullet(mut v, 560, 1.0, "Early pre-alpha: syntax and APIs will change")
+    bullet(mut v, 652, 1.5, "Ownership checker has known gaps")
+    bullet(mut v, 744, 2.0, "Crypto and TLS are unaudited")
+    bullet(mut v, 836, 2.5, "MIT licensed")
+    card(mut v, 4, 60, 990, 960, 250, 28, CARD, LINE, 2, 3.0, 0.35)
+    let sh = Typer { sc: 4, font: 2, size: 42, x0: 100.0, x: 100.0, y: 1040, t: 3.3, cps: 32.0 }
+    sh.seg(mut v, RED, "$$ ")
+    sh.seg(mut v, WHITE, "blood new hello && cd hello")
+    sh.line(1120)
+    sh.seg(mut v, RED, "$$ ")
+    sh.seg(mut v, WHITE, "blood run")
+    blob(mut v, 4, 540, 1420, 34, RED, 4.6, 0.3, 1)
+    txt(mut v, 4, 0, 96, 540, 1470, 1, WHITE, 4.75, 0.45, "blood-lang.org")
+    txt(mut v, 4, 2, 36, 540, 1610, 1, GREY, 5.05, 0.35, "github.com/anomalyco/blood")
+    Meta { counter, unit }
+}
+
+// Measures and rasterises every text item that uses one font file.
+fn layout(mut items: Vec<Item>, mut at: Atlas, mut places: Vec<Place>, font: u64, bytes: [u8]) fails { text.font.Error } {
+    let face = text.font.Face.from_bytes(bytes)?
+    let m = face.metrics()
+    let upm = m.units_per_em.to_f32()
+    let scratch = text.font.Scratch.new()
+    let path = Path.new()
+    let n = items.len()
+    for i in 0..n {
+        if items[i].kind == 0 && items[i].font == font {
+            let size = items[i].size
+            let scale = size.to_f32() / upm
+            let pen: f32 = 0.0
+            let p0 = places.len()
+            for ch in items[i].text.chars() {
+                let cp: u32 = ch
+                let gid = face.glyph_id(cp) ?? text.font.GlyphId.NOTDEF
+                let key = (font << 48) | (size << 32) | gid.to_u32().to_u64()
+                let gi = if at.index.lookup(key) is .Some(k) { k } else {
+                    path.reset(scale)
+                    face.outline_into(gid, mut scratch, mut path)?
+                    let k = rasterize(path, mut at)
+                    at.index.insert(key, k)
+                    k
+                }
+                places.push(Place { g: gi, x: std.f32.round(pen).to_i64() })
+                pen = pen + face.advance_width(gid).to_f32() * scale
+            }
+            let tw = std.f32.ceil(pen).to_i64()
+            items[i].p0 = p0
+            items[i].pn = places.len() - p0
+            items[i].w = tw
+            if items[i].anchor == 1 { items[i].x = items[i].x - tw / 2 }
+            if items[i].anchor == 2 { items[i].x = items[i].x - tw }
+            items[i].base = items[i].y + std.f32.round(m.ascent.to_f32() * scale).to_i64()
+            items[i].h = std.f32.ceil((m.ascent - m.descent).to_f32() * scale).to_i64()
+        }
+    }
+}
+
+fn draw_item(mut cv: Canvas, at: Atlas, places: Vec<Place>, it: Item, cx0: i64, cy0: i64, cx1: i64, cy1: i64) {
+    if it.kind == 0 {
+        for k in it.p0..(it.p0 + it.pn) {
+            let pl = places[k]
+            let g = at.glyphs[pl.g]
+            cv.blit(at.alpha, g, it.x + pl.x + g.left, it.base + g.top, it.col, cx0, cy0, cx1, cy1)
+        }
+    } else if it.kind == 1 {
+        cv.rrect(it.x, it.y, it.x + it.w, it.y + it.h, it.r, it.col, it.col2, it.sw, cx0, cy0, cx1, cy1)
+    } else {
+        let g = at.glyphs[it.g]
+        cv.blit(at.alpha, g, it.x + g.left, it.y + g.top, it.col, cx0, cy0, cx1, cy1)
+    }
+}
+
+// Advances one item to time t, drawing only the newly revealed strip.
+fn step_item(mut cv: Canvas, at: Atlas, places: Vec<Place>, mut it: Item, t: f64) {
+    if it.done || t < it.t0 { return }
+    let p = if it.dur <= 0.0 { 1.0 } else { (t - it.t0) / it.dur }
+    let full = p >= 0.9999
+    let cur: i64 = BIG
+    if !full {
+        if it.mode == 2 {
+            let k = std.f64.floor(p * it.n.to_f64() + 0.0001)
+            cur = it.bx + std.f64.round(k * it.step).to_i64()
+        } else {
+            let q = 1.0 - p
+            let e = 1.0 - q * q * q
+            let span = if it.mode == 1 { it.h } else { it.w }
+            let org = if it.mode == 1 { it.by } else { it.bx }
+            cur = org + std.f64.round(e * span.to_f64()).to_i64()
+        }
+    }
+    if cur > it.prev {
+        if it.mode == 1 {
+            draw_item(mut cv, at, places, it, 0 - BIG, it.prev, BIG, cur)
+        } else {
+            draw_item(mut cv, at, places, it, it.prev, 0 - BIG, cur, BIG)
+        }
+        it.prev = cur
+    }
+    if full { it.done = true }
+}
+
+// Dark background with a soft red glow behind the header.
+fn make_bg() -> Vec<u8> {
+    let bg: Vec<u8> = Vec.filled(CW * 1920 * 3, 0u8)
+    for y in 0..1920u64 {
+        for x in 0..CW {
+            let o = (y * CW + x) * 3
+            let g: f32 = 0.0
+            if y < 224 {
+                let dx = (x.to_f32() - 540.0) / 760.0
+                let dy = y.to_f32() / 224.0
+                let d = 1.0 - std.f32.sqrt(dx * dx + dy * dy)
+                if d > 0.0 { g = d * d * 0.6 }
+            }
+            bg[o] = (11.5 + 109.0 * g).to_u64().to_u8()
+            bg[o + 1] = (8.5 + 4.0 * g).to_u64().to_u8()
+            bg[o + 2] = (10.5 + 14.0 * g).to_u64().to_u8()
+        }
+    }
+    bg
+}
+
+fn ms(a: u64, b: u64) -> str {
+    let us = (b - a) / 1000
+    "${us / 1000}.${(us % 1000) / 100}${(us % 100) / 10} ms"
+}
+
+pub fn main() fails { std.sys.IoError, text.font.Error } {
+    provide { std.sys.Host } {
+        let t_start = std.perf.now_ns()
+        let args = std.os.args()
+        let out = if args.len() > 0 { args[0].clone() } else { "blood-language-30s.mp4" }
+        let fonts = if args.len() > 1 { args[1].clone() } else { "fonts" }
+        // Debug: a third argument N also writes frame N as raw YUV to dump.yuv.
+        let dump: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 99999 } else { 99999 }
+
+        let items: Vec<Item> = []
+        let meta = build(mut items)
+        let at = Atlas { alpha: [], glyphs: [], index: Map.new() }
+        let places: Vec<Place> = []
+        let paths = [FONT_BOLD, FONT_MED, FONT_MONO, FONT_MONOB]
+        for f in 0..4u64 {
+            let font_path = std.path.join(fonts, paths[f])
+            if !std.sys.Fs.exists(font_path)? {
+                std.sys.Stdio.eprintln("bloodvid: font not found: $font_path")
+                std.sys.Stdio.eprintln("run from the repository root, or pass the fonts directory: bloodvid OUT.mp4 FONTS_DIR")
+                return
+            }
+            let bytes = std.sys.Fs.read(font_path)?
+            layout(mut items, mut at, mut places, f, bytes)?
+        }
+        let path = Path.new()
+        let shapes: Map<i64, u64> = Map.new()
+        let maxw: i64 = 0
+        for i in 0..items.len() {
+            if items[i].kind == 2 {
+                let r = items[i].r
+                let gi = if shapes.lookup(r) is .Some(k) { k } else {
+                    let k = drop_shape(mut path, mut at, r)
+                    shapes.insert(r, k)
+                    k
+                }
+                let g = at.glyphs[gi]
+                items[i].g = gi
+                items[i].bx = items[i].x + g.left
+                items[i].by = items[i].y + g.top
+                items[i].w = g.w
+                items[i].h = g.h
+            } else {
+                items[i].bx = items[i].x
+                items[i].by = items[i].y
+            }
+            if items[i].mode == 3 && items[i].w > maxw { maxw = items[i].w }
+            if items[i].kind == 0 && items[i].x + items[i].w > 1024 {
+                std.sys.Stdio.eprintln("too wide: ${items[i].text} ends at ${items[i].x + items[i].w}")
+            }
+        }
+        items[meta.unit].x = 104 + maxw + 26
+        items[meta.unit].bx = items[meta.unit].x
+
+        let bg = make_bg()
+        let cv = Canvas { rgb: Vec.filled(CW * 1920 * 3, 0u8), dirty: Vec.filled(MBW * MBH, 0u8) }
+        let enc = Enc.new()
+        let t_ready = std.perf.now_ns()
+
+        let bar: i64 = 60
+        for f in 0..FRAMES {
+            let sc = f / SCENE_FRAMES
+            let lf = f % SCENE_FRAMES
+            let idr = lf == 0
+            if idr {
+                cv.rgb.copy_from_slice(0, bg, 0, bg.len())
+                bar = 60
+            }
+            let t = lf.to_f64() / 30.0
+            for i in 0..items.len() {
+                if items[i].scene == sc && items[i].mode != 3 {
+                    step_item(mut cv, at, places, mut items[i], t)
+                }
+            }
+            if sc == 3 && lf >= 39 && lf <= 63 && (lf - 39) % 2 == 0 {
+                cv.fill(100, 690, 104 + maxw + 4, 834, CARD)
+                draw_item(mut cv, at, places, items[meta.counter + (lf - 39) / 2], 0 - BIG, 0 - BIG, BIG, BIG)
+            }
+            let nb = 60 + ((960 * (f + 1)) / FRAMES).to_i64()
+            cv.fill(bar, 1840, nb, 1846, RED)
+            bar = nb
+            enc.frame(cv.rgb, mut cv.dirty, idr)
+            if f == dump {
+                let raw = std.bytes.Bytes.with_capacity(CW * 1920 * 2)
+                raw.push_bytes(enc.yp)
+                raw.push_bytes(enc.up)
+                raw.push_bytes(enc.vp)
+                std.sys.Fs.write("dump.yuv", std.bytes.Bytes.into_vec(move raw))?
+            }
+        }
+        let t_enc = std.perf.now_ns()
+
+        let n_pcm = enc.n_pcm
+        let n_flat = enc.n_flat
+        let max_frame = enc.max_frame
+        let file = Enc.mp4(move enc, 30, 1080, 1920)
+        let size = file.len()
+        std.sys.Fs.write(out, file)?
+        let t_end = std.perf.now_ns()
+        std.sys.Stdio.eprintln("setup ${ms(t_start, t_ready)} | draw+encode ${ms(t_ready, t_enc)} | mux+write ${ms(t_enc, t_end)} | total ${ms(t_start, t_end)}")
+        std.sys.Stdio.eprintln("frames $FRAMES | bytes $size | raw blocks $n_pcm | flat blocks $n_flat | largest frame $max_frame | glyphs ${at.glyphs.len()}")
+    }
+}

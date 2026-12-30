@@ -1,0 +1,8 @@
+.blood/
+/bloodvid
+/*.mp4
+dump.yuv
+*.o
+*.obj
+*.exe
+*.pdb

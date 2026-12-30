@@ -1,0 +1,547 @@
+namespace bloodvid
+
+// Minimal H.264 writer (Constrained Baseline, CAVLC) plus an MP4 container.
+// It only knows three macroblock kinds, which is all a flat motion-graphics
+// frame needs:
+//   skip  - unchanged since the previous frame (costs a fraction of a bit)
+//   flat  - one solid colour continuing from the left or top neighbour (~1.5 bytes)
+//   pcm   - raw pixels, lossless (384 bytes)
+
+pub const CW: u64 = 1088
+pub const CWC: u64 = 544
+pub const MBW: u64 = 68
+pub const MBH: u64 = 120
+
+pub struct BitW {
+    out: std.bytes.Bytes,
+    acc: u64,
+    cnt: u64,
+    zeros: u64,
+}
+
+fn BitW.new(cap: u64) -> BitW {
+    BitW { out: std.bytes.Bytes.with_capacity(cap), acc: 0, cnt: 0, zeros: 0 }
+}
+
+// One payload byte, with H.264 emulation prevention (00 00 0x -> 00 00 03 0x).
+@inline
+fn BitW.emit(mut w: BitW, b: u8) {
+    if w.zeros >= 2 && b <= 3 {
+        w.out.push_byte(3)
+        w.zeros = 0
+    }
+    w.out.push_byte(b)
+    if b == 0 { w.zeros = w.zeros + 1 } else { w.zeros = 0 }
+}
+
+fn BitW.put(mut w: BitW, v: u64, n: u64) {
+    w.acc = (w.acc << n) | v
+    w.cnt = w.cnt + n
+    while w.cnt >= 8 {
+        w.cnt = w.cnt - 8
+        let b = ((w.acc >> w.cnt) & 0xff).to_u8()
+        w.emit(b)
+    }
+    w.acc = w.acc & ((1u64 << w.cnt) - 1)
+}
+
+// Unsigned Exp-Golomb.
+fn BitW.ue(mut w: BitW, v: u64) {
+    let x = v + 1
+    let bits: u64 = 0
+    while (x >> (bits + 1)) != 0 { bits = bits + 1 }
+    w.put(x, 2 * bits + 1)
+}
+
+fn BitW.align(mut w: BitW) {
+    if w.cnt > 0 { w.put(0, 8 - w.cnt) }
+}
+
+// Raw bytes that contain no zero byte (limited-range video samples never do).
+fn BitW.raw(mut w: BitW, xs: [u8]) {
+    w.out.push_bytes(xs)
+    w.zeros = 0
+}
+
+// Starts a length-prefixed NAL unit; returns where the length goes.
+fn BitW.nal_begin(mut w: BitW, header: u8) -> u64 {
+    let at = w.out.len()
+    w.out.push_u32_be(0)
+    w.out.push_byte(header)
+    w.zeros = 0
+    at
+}
+
+fn BitW.nal_end(mut w: BitW, at: u64) -> u64 {
+    w.put(1, 1)
+    w.align()
+    let n = w.out.len() - at - 4
+    w.out.put_u32_be(at, n.to_u32())
+    n + 4
+}
+
+fn sps_bytes() -> Vec<u8> {
+    let w = BitW.new(64)
+    w.out.push_byte(0x67)
+    w.put(66, 8)      // profile_idc: Baseline
+    w.put(0xC0, 8)    // constraint_set0 + set1
+    w.put(40, 8)      // level 4.0
+    w.ue(0)           // seq_parameter_set_id
+    w.ue(0)           // log2_max_frame_num_minus4
+    w.ue(2)           // pic_order_cnt_type 2: output order = decode order
+    w.ue(1)           // max_num_ref_frames
+    w.put(0, 1)       // gaps_in_frame_num_value_allowed_flag
+    w.ue(MBW - 1)
+    w.ue(MBH - 1)
+    w.put(1, 1)       // frame_mbs_only_flag
+    w.put(1, 1)       // direct_8x8_inference_flag
+    w.put(1, 1)       // frame_cropping_flag: 1088 -> 1080
+    w.ue(0)
+    w.ue(4)
+    w.ue(0)
+    w.ue(0)
+    w.put(1, 1)       // vui_parameters_present_flag
+    w.put(0, 1)       // aspect_ratio_info_present_flag
+    w.put(0, 1)       // overscan_info_present_flag
+    w.put(1, 1)       // video_signal_type_present_flag
+    w.put(5, 3)       // video_format: unspecified
+    w.put(0, 1)       // video_full_range_flag: limited
+    w.put(1, 1)       // colour_description_present_flag
+    w.put(1, 8)       // BT.709 primaries
+    w.put(1, 8)       // BT.709 transfer
+    w.put(1, 8)       // BT.709 matrix
+    w.put(0, 1)       // chroma_loc_info_present_flag
+    w.put(1, 1)       // timing_info_present_flag
+    w.put(1, 32)      // num_units_in_tick
+    w.put(60, 32)     // time_scale -> 30 fps
+    w.put(1, 1)       // fixed_frame_rate_flag
+    w.put(0, 1)       // nal_hrd_parameters_present_flag
+    w.put(0, 1)       // vcl_hrd_parameters_present_flag
+    w.put(0, 1)       // pic_struct_present_flag
+    w.put(1, 1)       // bitstream_restriction_flag
+    w.put(1, 1)       // motion_vectors_over_pic_boundaries_flag
+    w.ue(0)           // max_bytes_per_pic_denom
+    w.ue(0)           // max_bits_per_mb_denom
+    w.ue(10)          // log2_max_mv_length_horizontal
+    w.ue(10)          // log2_max_mv_length_vertical
+    w.ue(0)           // max_num_reorder_frames
+    w.ue(1)           // max_dec_frame_buffering
+    w.put(1, 1)
+    w.align()
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+fn pps_bytes() -> Vec<u8> {
+    let w = BitW.new(16)
+    w.out.push_byte(0x68)
+    w.ue(0)           // pic_parameter_set_id
+    w.ue(0)           // seq_parameter_set_id
+    w.put(0, 1)       // entropy_coding_mode_flag: CAVLC
+    w.put(0, 1)       // bottom_field_pic_order_in_frame_present_flag
+    w.ue(0)           // num_slice_groups_minus1
+    w.ue(0)           // num_ref_idx_l0_default_active_minus1
+    w.ue(0)           // num_ref_idx_l1_default_active_minus1
+    w.put(0, 1)       // weighted_pred_flag
+    w.put(0, 2)       // weighted_bipred_idc
+    w.put(1, 1)       // pic_init_qp_minus26 = 0
+    w.put(1, 1)       // pic_init_qs_minus26 = 0
+    w.put(1, 1)       // chroma_qp_index_offset = 0
+    w.put(1, 1)       // deblocking_filter_control_present_flag
+    w.put(0, 1)       // constrained_intra_pred_flag
+    w.put(0, 1)       // redundant_pic_cnt_present_flag
+    w.put(1, 1)
+    w.align()
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+pub struct Enc {
+    yp: Vec<u8>,
+    up: Vec<u8>,
+    vp: Vec<u8>,
+    mbt: Vec<u8>,
+    w: BitW,
+    sizes: Vec<u32>,
+    sync: Vec<u32>,
+    frame_num: u64,
+    idr_id: u64,
+    n_pcm: u64,
+    n_flat: u64,
+    max_frame: u64,
+}
+
+fn Enc.new() -> Enc {
+    Enc {
+        yp: Vec.filled(CW * MBH * 16, 0u8),
+        up: Vec.filled(CWC * MBH * 8, 0u8),
+        vp: Vec.filled(CWC * MBH * 8, 0u8),
+        mbt: Vec.filled(MBW * MBH, 0u8),
+        w: BitW.new(12_000_000),
+        sizes: [],
+        sync: [],
+        frame_num: 0,
+        idr_id: 0,
+        n_pcm: 0,
+        n_flat: 0,
+        max_frame: 0,
+    }
+}
+
+// Converts one 16x16 block of the RGB canvas to BT.709 limited-range 4:2:0 and
+// stores it in the planes. Returns true if any sample changed.
+fn Enc.convert_mb(mut e: Enc, rgb: [u8], mx: u64, my: u64) -> bool {
+    let changed = false
+    let x0 = mx * 16
+    let y0 = my * 16
+    for j in 0..8u64 {
+        let ra = ((y0 + j * 2) * CW + x0) * 3
+        let rb = ra + CW * 3
+        let ya = (y0 + j * 2) * CW + x0
+        let yb = ya + CW
+        let ca = (my * 8 + j) * CWC + mx * 8
+        for i in 0..8u64 {
+            let o = ra + i * 6
+            let p = rb + i * 6
+            let r0 = rgb[o].to_u64()
+            let g0 = rgb[o + 1].to_u64()
+            let b0 = rgb[o + 2].to_u64()
+            let r1 = rgb[o + 3].to_u64()
+            let g1 = rgb[o + 4].to_u64()
+            let b1 = rgb[o + 5].to_u64()
+            let r2 = rgb[p].to_u64()
+            let g2 = rgb[p + 1].to_u64()
+            let b2 = rgb[p + 2].to_u64()
+            let r3 = rgb[p + 3].to_u64()
+            let g3 = rgb[p + 4].to_u64()
+            let b3 = rgb[p + 5].to_u64()
+            let v0 = (((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16).to_u8()
+            let v1 = (((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16).to_u8()
+            let v2 = (((47 * r2 + 157 * g2 + 16 * b2 + 128) >> 8) + 16).to_u8()
+            let v3 = (((47 * r3 + 157 * g3 + 16 * b3 + 128) >> 8) + 16).to_u8()
+            let rs = r0 + r1 + r2 + r3
+            let gs = g0 + g1 + g2 + g3
+            let bs = b0 + b1 + b2 + b3
+            let cb = ((112 * bs + 131584 - 26 * rs - 87 * gs) >> 10).to_u8()
+            let cr = ((112 * rs + 131584 - 102 * gs - 10 * bs) >> 10).to_u8()
+            let yi = ya + i * 2
+            let yj = yb + i * 2
+            if e.yp[yi] != v0 || e.yp[yi + 1] != v1 || e.yp[yj] != v2 || e.yp[yj + 1] != v3
+                || e.up[ca + i] != cb || e.vp[ca + i] != cr {
+                changed = true
+                e.yp[yi] = v0
+                e.yp[yi + 1] = v1
+                e.yp[yj] = v2
+                e.yp[yj + 1] = v3
+                e.up[ca + i] = cb
+                e.vp[ca + i] = cr
+            }
+        }
+    }
+    changed
+}
+
+// Can this block be written as "one colour, copied from a neighbour"?
+// Returns 0 if not, else luma_mode (1 = from top, 2 = from left) + 4 * chroma_mode
+// (1 = from left, 2 = from top), matching the H.264 code numbers.
+fn Enc.flat_mode(e: Enc, mx: u64, my: u64) -> u64 {
+    let y0 = my * 16 * CW + mx * 16
+    let c0 = my * 8 * CWC + mx * 8
+    let cy = e.yp[y0]
+    let cu = e.up[c0]
+    let cv = e.vp[c0]
+    for j in 0..16u64 {
+        let row = y0 + j * CW
+        for i in 0..16u64 {
+            if e.yp[row + i] != cy { return 0 }
+        }
+    }
+    for j in 0..8u64 {
+        let row = c0 + j * CWC
+        for i in 0..8u64 {
+            if e.up[row + i] != cu || e.vp[row + i] != cv { return 0 }
+        }
+    }
+    let luma: u64 = 0
+    let chroma: u64 = 0
+    if mx > 0 {
+        let ok = true
+        for j in 0..16u64 {
+            if e.yp[y0 + j * CW - 1] != cy { ok = false }
+        }
+        if ok { luma = 2 }
+        let okc = true
+        for j in 0..8u64 {
+            if e.up[c0 + j * CWC - 1] != cu || e.vp[c0 + j * CWC - 1] != cv { okc = false }
+        }
+        if okc { chroma = 1 }
+    }
+    if my > 0 && (luma == 0 || chroma == 0) {
+        if luma == 0 {
+            let ok = true
+            for i in 0..16u64 {
+                if e.yp[y0 - CW + i] != cy { ok = false }
+            }
+            if ok { luma = 1 }
+        }
+        if chroma == 0 {
+            let okc = true
+            for i in 0..8u64 {
+                if e.up[c0 - CWC + i] != cu || e.vp[c0 - CWC + i] != cv { okc = false }
+            }
+            if okc { chroma = 2 }
+        }
+    }
+    if luma == 0 || chroma == 0 { return 0 }
+    luma + 4 * chroma
+}
+
+// Encodes the canvas as one frame. `dirty` says which blocks were drawn on.
+fn Enc.frame(mut e: Enc, rgb: [u8], mut dirty: Vec<u8>, idr: bool) {
+    let at = if idr { e.w.nal_begin(0x65) } else { e.w.nal_begin(0x41) }
+    if idr {
+        e.frame_num = 0
+        e.sync.push((e.sizes.len() + 1).to_u32())
+    }
+    e.w.ue(0)                               // first_mb_in_slice
+    e.w.ue(if idr { 7 } else { 5 })         // slice_type: I or P
+    e.w.ue(0)                               // pic_parameter_set_id
+    e.w.put(e.frame_num, 4)                 // frame_num
+    if idr {
+        e.w.ue(e.idr_id)                    // idr_pic_id
+        e.idr_id = e.idr_id + 1
+        e.w.put(0, 2)                       // no_output_of_prior_pics, long_term_reference
+    } else {
+        e.w.put(0, 3)                       // ref override, list modification, adaptive marking
+    }
+    e.w.put(1, 1)                           // slice_qp_delta = 0
+    e.w.ue(1)                               // disable_deblocking_filter_idc = 1
+    let skip: u64 = 0
+    let base: u64 = if idr { 0 } else { 5 }
+    for my in 0..MBH {
+        for mx in 0..MBW {
+            let i = my * MBW + mx
+            let coded = false
+            if idr || dirty[i] != 0 {
+                let ch = e.convert_mb(rgb, mx, my)
+                coded = idr || ch
+                dirty[i] = 0
+            }
+            if !coded {
+                e.mbt[i] = 0
+                skip = skip + 1
+            } else {
+                if !idr {
+                    e.w.ue(skip)
+                    skip = 0
+                }
+                let fm = e.flat_mode(mx, my)
+                if fm != 0 {
+                    let near_pcm = (mx > 0 && e.mbt[i - 1] == 2) || (my > 0 && e.mbt[i - MBW] == 2)
+                    e.w.ue(base + (fm & 3))     // Intra16x16, no residual
+                    e.w.ue(fm >> 2)             // intra_chroma_pred_mode
+                    e.w.put(1, 1)               // mb_qp_delta = 0
+                    if near_pcm { e.w.put(3, 6) } else { e.w.put(1, 1) }   // coeff_token: no coefficients
+                    e.mbt[i] = 1
+                    e.n_flat = e.n_flat + 1
+                } else {
+                    e.w.ue(base + 25)           // I_PCM
+                    e.w.align()
+                    let y0 = my * 16 * CW + mx * 16
+                    for j in 0..16u64 {
+                        let r = y0 + j * CW
+                        e.w.raw(e.yp[r..r + 16])
+                    }
+                    let c0 = my * 8 * CWC + mx * 8
+                    for j in 0..8u64 {
+                        let r = c0 + j * CWC
+                        e.w.raw(e.up[r..r + 8])
+                    }
+                    for j in 0..8u64 {
+                        let r = c0 + j * CWC
+                        e.w.raw(e.vp[r..r + 8])
+                    }
+                    e.mbt[i] = 2
+                    e.n_pcm = e.n_pcm + 1
+                }
+            }
+        }
+    }
+    if !idr && skip > 0 { e.w.ue(skip) }
+    let n = e.w.nal_end(at)
+    if n > e.max_frame { e.max_frame = n }
+    e.sizes.push(n.to_u32())
+    e.frame_num = (e.frame_num + 1) % 16
+}
+
+fn box_begin(mut b: std.bytes.Bytes, tag: str) -> u64 {
+    let at = b.len()
+    b.push_u32_be(0)
+    b.push_str(tag)
+    at
+}
+
+fn box_end(mut b: std.bytes.Bytes, at: u64) {
+    let n = b.len() - at
+    b.put_u32_be(at, n.to_u32())
+}
+
+fn pad(mut b: std.bytes.Bytes, n: u64) {
+    for _i in 0..n { b.push_byte(0) }
+}
+
+fn matrix(mut b: std.bytes.Bytes) {
+    b.push_u32_be(0x00010000)
+    pad(mut b, 12)
+    b.push_u32_be(0x00010000)
+    pad(mut b, 12)
+    b.push_u32_be(0x40000000)
+}
+
+// Builds the whole .mp4: ftyp + moov (index first, so it streams) + mdat.
+fn Enc.mp4(move e: Enc, fps: u32, width: u32, height: u32) -> Vec<u8> {
+    let sps = sps_bytes()
+    let pps = pps_bytes()
+    let n = e.sizes.len().to_u32()
+    let tick: u32 = 1000
+    let scale: u32 = fps * tick
+    let dur_media: u32 = n * tick
+    let dur_movie: u32 = n * 1000 / fps
+    let payload = std.bytes.Bytes.into_vec(move e.w.out)
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 8192)
+
+    let ftyp = box_begin(mut b, "ftyp")
+    b.push_str("isom")
+    b.push_u32_be(0x200)
+    b.push_str("isomiso2avc1mp41")
+    box_end(mut b, ftyp)
+
+    let moov = box_begin(mut b, "moov")
+    let mvhd = box_begin(mut b, "mvhd")
+    pad(mut b, 12)
+    b.push_u32_be(1000)
+    b.push_u32_be(dur_movie)
+    b.push_u32_be(0x00010000)
+    b.push_u16_be(0x0100)
+    pad(mut b, 10)
+    matrix(mut b)
+    pad(mut b, 24)
+    b.push_u32_be(2)
+    box_end(mut b, mvhd)
+
+    let trak = box_begin(mut b, "trak")
+    let tkhd = box_begin(mut b, "tkhd")
+    b.push_u32_be(3)
+    pad(mut b, 8)
+    b.push_u32_be(1)
+    pad(mut b, 4)
+    b.push_u32_be(dur_movie)
+    pad(mut b, 16)
+    matrix(mut b)
+    b.push_u32_be(width << 16)
+    b.push_u32_be(height << 16)
+    box_end(mut b, tkhd)
+
+    let mdia = box_begin(mut b, "mdia")
+    let mdhd = box_begin(mut b, "mdhd")
+    pad(mut b, 12)
+    b.push_u32_be(scale)
+    b.push_u32_be(dur_media)
+    b.push_u16_be(0x55C4)
+    pad(mut b, 2)
+    box_end(mut b, mdhd)
+    let hdlr = box_begin(mut b, "hdlr")
+    pad(mut b, 8)
+    b.push_str("vide")
+    pad(mut b, 12)
+    b.push_str("VideoHandler")
+    pad(mut b, 1)
+    box_end(mut b, hdlr)
+
+    let minf = box_begin(mut b, "minf")
+    let vmhd = box_begin(mut b, "vmhd")
+    b.push_u32_be(1)
+    pad(mut b, 8)
+    box_end(mut b, vmhd)
+    let dinf = box_begin(mut b, "dinf")
+    let dref = box_begin(mut b, "dref")
+    pad(mut b, 4)
+    b.push_u32_be(1)
+    let url = box_begin(mut b, "url ")
+    b.push_u32_be(1)
+    box_end(mut b, url)
+    box_end(mut b, dref)
+    box_end(mut b, dinf)
+
+    let stbl = box_begin(mut b, "stbl")
+    let stsd = box_begin(mut b, "stsd")
+    pad(mut b, 4)
+    b.push_u32_be(1)
+    let avc1 = box_begin(mut b, "avc1")
+    pad(mut b, 6)
+    b.push_u16_be(1)
+    pad(mut b, 16)
+    b.push_u16_be(width.to_u16())
+    b.push_u16_be(height.to_u16())
+    b.push_u32_be(0x00480000)
+    b.push_u32_be(0x00480000)
+    pad(mut b, 4)
+    b.push_u16_be(1)
+    pad(mut b, 32)
+    b.push_u16_be(0x0018)
+    b.push_u16_be(0xFFFF)
+    let avcc = box_begin(mut b, "avcC")
+    b.push_byte(1)
+    b.push_byte(sps[1])
+    b.push_byte(sps[2])
+    b.push_byte(sps[3])
+    b.push_byte(0xFF)
+    b.push_byte(0xE1)
+    b.push_u16_be(sps.len().to_u16())
+    b.push_bytes(sps)
+    b.push_byte(1)
+    b.push_u16_be(pps.len().to_u16())
+    b.push_bytes(pps)
+    box_end(mut b, avcc)
+    box_end(mut b, avc1)
+    box_end(mut b, stsd)
+
+    let stts = box_begin(mut b, "stts")
+    pad(mut b, 4)
+    b.push_u32_be(1)
+    b.push_u32_be(n)
+    b.push_u32_be(tick)
+    box_end(mut b, stts)
+    let stss = box_begin(mut b, "stss")
+    pad(mut b, 4)
+    b.push_u32_be(e.sync.len().to_u32())
+    for s in e.sync { b.push_u32_be(s) }
+    box_end(mut b, stss)
+    let stsc = box_begin(mut b, "stsc")
+    pad(mut b, 4)
+    b.push_u32_be(1)
+    b.push_u32_be(1)
+    b.push_u32_be(n)
+    b.push_u32_be(1)
+    box_end(mut b, stsc)
+    let stsz = box_begin(mut b, "stsz")
+    pad(mut b, 8)
+    b.push_u32_be(n)
+    for s in e.sizes { b.push_u32_be(s) }
+    box_end(mut b, stsz)
+    let stco = box_begin(mut b, "stco")
+    pad(mut b, 4)
+    b.push_u32_be(1)
+    let stco_at = b.len()
+    b.push_u32_be(0)
+    box_end(mut b, stco)
+    box_end(mut b, stbl)
+    box_end(mut b, minf)
+    box_end(mut b, mdia)
+    box_end(mut b, trak)
+    box_end(mut b, moov)
+
+    let mdat = box_begin(mut b, "mdat")
+    b.put_u32_be(stco_at, b.len().to_u32())
+    b.push_bytes(payload)
+    box_end(mut b, mdat)
+    std.bytes.Bytes.into_vec(move b)
+}

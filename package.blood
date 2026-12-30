@@ -1,0 +1,7 @@
+Package {
+    name: "bloodvid"
+    version: "0.1.0"
+    entry: "bloodvid.main"
+    toolchain: "0.0.28"
+    deps: [Dep { name: "text.font", source: .Blood }]
+}

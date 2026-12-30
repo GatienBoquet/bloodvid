@@ -1,0 +1,403 @@
+namespace bloodvid
+
+// Canvas, shapes and text. Fonts are parsed with Blood's own `text.font`
+// package; the anti-aliased glyph rasteriser below is written here.
+
+pub const VW: i64 = 1080
+pub const VH: i64 = 1920
+pub const BIG: i64 = 1000000
+
+pub struct Canvas {
+    rgb: Vec<u8>,
+    dirty: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct Glyph {
+    off: u64,
+    w: i64,
+    h: i64,
+    left: i64,
+    top: i64,
+}
+
+@derive(Copy)
+pub struct Place {
+    g: u64,
+    x: i64,
+}
+
+pub struct Atlas {
+    alpha: Vec<u8>,
+    glyphs: Vec<Glyph>,
+    index: Map<u64, u64>,
+}
+
+fn imax(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn imin(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+@inline
+fn mix8(d: u8, s: u8, a: u64) -> u8 {
+    ((d.to_u64() * (255 - a) + s.to_u64() * a + 127) / 255).to_u8()
+}
+
+fn Canvas.mark(mut c: Canvas, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let mx0 = (x0 / 16).to_u64()
+    let mx1 = ((x1 - 1) / 16).to_u64()
+    let my0 = (y0 / 16).to_u64()
+    let my1 = ((y1 - 1) / 16).to_u64()
+    for my in my0..=my1 {
+        for mx in mx0..=mx1 {
+            c.dirty[my * MBW + mx] = 1
+        }
+    }
+}
+
+fn Canvas.fill(mut c: Canvas, x0: i64, y0: i64, x1: i64, y1: i64, col: u32) {
+    let ax = imax(x0, 0)
+    let ay = imax(y0, 0)
+    let bx = imin(x1, VW)
+    let by = imin(y1, VH)
+    if ax >= bx || ay >= by { return }
+    let r = ((col >> 16) & 0xff).to_u8()
+    let g = ((col >> 8) & 0xff).to_u8()
+    let b = (col & 0xff).to_u8()
+    let n = (bx - ax).to_u64()
+    for y in ay..by {
+        let row = (y.to_u64() * CW + ax.to_u64()) * 3
+        for k in 0..n {
+            let o = row + k * 3
+            c.rgb[o] = r
+            c.rgb[o + 1] = g
+            c.rgb[o + 2] = b
+        }
+    }
+    c.mark(ax, ay, bx, by)
+}
+
+// Draws one coverage bitmap in a solid colour, inside a clip rectangle.
+fn Canvas.blit(mut c: Canvas, alpha: [u8], g: Glyph, dx: i64, dy: i64, col: u32, cx0: i64, cy0: i64, cx1: i64, cy1: i64) {
+    if g.w == 0 || g.h == 0 { return }
+    let x0 = imax(dx, imax(cx0, 0))
+    let y0 = imax(dy, imax(cy0, 0))
+    let x1 = imin(dx + g.w, imin(cx1, VW))
+    let y1 = imin(dy + g.h, imin(cy1, VH))
+    if x0 >= x1 || y0 >= y1 { return }
+    let r = ((col >> 16) & 0xff).to_u8()
+    let gg = ((col >> 8) & 0xff).to_u8()
+    let b = (col & 0xff).to_u8()
+    let n = (x1 - x0).to_u64()
+    for y in y0..y1 {
+        let srow = g.off + ((y - dy) * g.w + (x0 - dx)).to_u64()
+        let drow = (y.to_u64() * CW + x0.to_u64()) * 3
+        for k in 0..n {
+            let a = alpha[srow + k].to_u64()
+            if a != 0 {
+                let o = drow + k * 3
+                if a == 255 {
+                    c.rgb[o] = r
+                    c.rgb[o + 1] = gg
+                    c.rgb[o + 2] = b
+                } else {
+                    c.rgb[o] = mix8(c.rgb[o], r, a)
+                    c.rgb[o + 1] = mix8(c.rgb[o + 1], gg, a)
+                    c.rgb[o + 2] = mix8(c.rgb[o + 2], b, a)
+                }
+            }
+        }
+    }
+    c.mark(x0, y0, x1, y1)
+}
+
+fn chan(col: u32, shift: u32) -> f32 { ((col >> shift) & 0xff).to_f32() }
+
+// Rounded rectangle with an optional inner stroke, inside a clip rectangle.
+fn Canvas.rrect(mut c: Canvas, x0: i64, y0: i64, x1: i64, y1: i64, r: i64, fill: u32, stroke: u32, sw: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64) {
+    let ax = imax(x0, imax(cx0, 0))
+    let ay = imax(y0, imax(cy0, 0))
+    let bx = imin(x1, imin(cx1, VW))
+    let by = imin(y1, imin(cy1, VH))
+    if ax >= bx || ay >= by { return }
+    let fr = ((fill >> 16) & 0xff).to_u8()
+    let fg = ((fill >> 8) & 0xff).to_u8()
+    let fb = (fill & 0xff).to_u8()
+    let sr = ((stroke >> 16) & 0xff).to_u8()
+    let sg = ((stroke >> 8) & 0xff).to_u8()
+    let sb = (stroke & 0xff).to_u8()
+    let rf = r.to_f32()
+    let swf = sw.to_f32()
+    for y in ay..by {
+        let in_y = y >= y0 + r && y < y1 - r
+        let row = y.to_u64() * CW
+        for x in ax..bx {
+            let o = (row + x.to_u64()) * 3
+            let in_x = x >= x0 + r && x < x1 - r
+            if (in_x && y >= y0 + sw && y < y1 - sw) || (in_y && x >= x0 + sw && x < x1 - sw) {
+                c.rgb[o] = fr
+                c.rgb[o + 1] = fg
+                c.rgb[o + 2] = fb
+            } else if in_x || in_y {
+                c.rgb[o] = sr
+                c.rgb[o + 1] = sg
+                c.rgb[o + 2] = sb
+            } else {
+                let ccx = if x < x0 + r { (x0 + r).to_f32() } else { (x1 - r).to_f32() }
+                let ccy = if y < y0 + r { (y0 + r).to_f32() } else { (y1 - r).to_f32() }
+                let ddx = x.to_f32() + 0.5 - ccx
+                let ddy = y.to_f32() + 0.5 - ccy
+                let d = std.f32.sqrt(ddx * ddx + ddy * ddy) - rf
+                let a_out = fclamp(0.5 - d, 0.0, 1.0)
+                if a_out > 0.0 {
+                    let a_in = if sw > 0 { fclamp(0.5 - (d + swf), 0.0, 1.0) } else { 1.0 }
+                    let pr = chan(stroke, 16) + (chan(fill, 16) - chan(stroke, 16)) * a_in
+                    let pg = chan(stroke, 8) + (chan(fill, 8) - chan(stroke, 8)) * a_in
+                    let pb = chan(stroke, 0) + (chan(fill, 0) - chan(stroke, 0)) * a_in
+                    let dr = c.rgb[o].to_f32()
+                    let dg = c.rgb[o + 1].to_f32()
+                    let db = c.rgb[o + 2].to_f32()
+                    c.rgb[o] = (dr + (pr - dr) * a_out + 0.5).to_u64().to_u8()
+                    c.rgb[o + 1] = (dg + (pg - dg) * a_out + 0.5).to_u64().to_u8()
+                    c.rgb[o + 2] = (db + (pb - db) * a_out + 0.5).to_u64().to_u8()
+                }
+            }
+        }
+    }
+    c.mark(ax, ay, bx, by)
+}
+
+// A polyline outline in pixels (y down), collected from font curves.
+pub struct Path {
+    lines: Vec<f32>,
+    scale: f32,
+    cx: f32,
+    cy: f32,
+    sx: f32,
+    sy: f32,
+    minx: f32,
+    miny: f32,
+    maxx: f32,
+    maxy: f32,
+}
+
+fn Path.new() -> Path {
+    Path { lines: [], scale: 1.0, cx: 0.0, cy: 0.0, sx: 0.0, sy: 0.0, minx: 0.0, miny: 0.0, maxx: 0.0, maxy: 0.0 }
+}
+
+fn Path.reset(mut p: Path, scale: f32) {
+    p.lines.clear()
+    p.scale = scale
+    p.cx = 0.0
+    p.cy = 0.0
+    p.sx = 0.0
+    p.sy = 0.0
+    p.minx = 1.0e9
+    p.miny = 1.0e9
+    p.maxx = -1.0e9
+    p.maxy = -1.0e9
+}
+
+fn Path.add(mut p: Path, x0: f32, y0: f32, x1: f32, y1: f32) {
+    p.lines.push(x0)
+    p.lines.push(y0)
+    p.lines.push(x1)
+    p.lines.push(y1)
+    p.minx = std.f32.min(p.minx, std.f32.min(x0, x1))
+    p.maxx = std.f32.max(p.maxx, std.f32.max(x0, x1))
+    p.miny = std.f32.min(p.miny, std.f32.min(y0, y1))
+    p.maxy = std.f32.max(p.maxy, std.f32.max(y0, y1))
+}
+
+impl text.font.OutlineSink for Path {
+    fn move_to(mut sink: Path, x: f32, y: f32) {
+        sink.cx = x * sink.scale
+        sink.cy = 0.0 - y * sink.scale
+        sink.sx = sink.cx
+        sink.sy = sink.cy
+    }
+
+    fn line_to(mut sink: Path, x: f32, y: f32) {
+        let ax = sink.cx
+        let ay = sink.cy
+        let px = x * sink.scale
+        let py = 0.0 - y * sink.scale
+        sink.add(ax, ay, px, py)
+        sink.cx = px
+        sink.cy = py
+    }
+
+    fn quad_to(mut sink: Path, cx: f32, cy: f32, x: f32, y: f32) {
+        let x0 = sink.cx
+        let y0 = sink.cy
+        let x1 = cx * sink.scale
+        let y1 = 0.0 - cy * sink.scale
+        let x2 = x * sink.scale
+        let y2 = 0.0 - y * sink.scale
+        let devx = x0 - 2.0 * x1 + x2
+        let devy = y0 - 2.0 * y1 + y2
+        let devsq = devx * devx + devy * devy
+        let n: u64 = if devsq < 0.333 { 1 } else { 1 + std.f32.sqrt(std.f32.sqrt(3.0 * devsq)).to_u64() }
+        let px = x0
+        let py = y0
+        for i in 1..=n {
+            let t = i.to_f32() / n.to_f32()
+            let mt = 1.0 - t
+            let qx = mt * mt * x0 + 2.0 * mt * t * x1 + t * t * x2
+            let qy = mt * mt * y0 + 2.0 * mt * t * y1 + t * t * y2
+            sink.add(px, py, qx, qy)
+            px = qx
+            py = qy
+        }
+        sink.cx = x2
+        sink.cy = y2
+    }
+
+    fn cubic_to(mut sink: Path, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let x0 = sink.cx
+        let y0 = sink.cy
+        let x1 = c1x * sink.scale
+        let y1 = 0.0 - c1y * sink.scale
+        let x2 = c2x * sink.scale
+        let y2 = 0.0 - c2y * sink.scale
+        let x3 = x * sink.scale
+        let y3 = 0.0 - y * sink.scale
+        let px = x0
+        let py = y0
+        for i in 1..=16u64 {
+            let t = i.to_f32() / 16.0
+            let mt = 1.0 - t
+            let qx = mt * mt * mt * x0 + 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t * x3
+            let qy = mt * mt * mt * y0 + 3.0 * mt * mt * t * y1 + 3.0 * mt * t * t * y2 + t * t * t * y3
+            sink.add(px, py, qx, qy)
+            px = qx
+            py = qy
+        }
+        sink.cx = x3
+        sink.cy = y3
+    }
+
+    fn close(mut sink: Path) {
+        let ax = sink.cx
+        let ay = sink.cy
+        let bx = sink.sx
+        let by = sink.sy
+        if ax != bx || ay != by { sink.add(ax, ay, bx, by) }
+        sink.cx = bx
+        sink.cy = by
+    }
+}
+
+// Signed-area accumulation for one edge (exact coverage, one pass per edge).
+fn acc_line(mut acc: Vec<f32>, w: u64, h: u64, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let dir: f32 = 1.0
+    let x0 = ax
+    let y0 = ay
+    let x1 = bx
+    let y1 = by
+    if ay > by {
+        dir = -1.0
+        x0 = bx
+        y0 = by
+        x1 = ax
+        y1 = ay
+    }
+    let dxdy = (x1 - x0) / (y1 - y0)
+    let x = x0
+    let ys = std.f32.floor(y0).to_u64()
+    let ye = std.f32.ceil(y1).to_u64()
+    if ye > h { ye = h }
+    for y in ys..ye {
+        let yf = y.to_f32()
+        let dy = std.f32.min(yf + 1.0, y1) - std.f32.max(yf, y0)
+        let xnext = x + dxdy * dy
+        let d = dy * dir
+        let xa = std.f32.min(x, xnext)
+        let xb = std.f32.max(x, xnext)
+        let xaf = std.f32.floor(xa)
+        let xai = xaf.to_u64()
+        let xbc = std.f32.ceil(xb)
+        let xbi = xbc.to_u64()
+        let ls = y * w
+        if xbi <= xai + 1 {
+            let xmf = 0.5 * (x + xnext) - xaf
+            acc[ls + xai] = acc[ls + xai] + (d - d * xmf)
+            acc[ls + xai + 1] = acc[ls + xai + 1] + d * xmf
+        } else {
+            let s = 1.0 / (xb - xa)
+            let x0f = xa - xaf
+            let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            let x1f = xb - xbc + 1.0
+            let am = 0.5 * s * x1f * x1f
+            acc[ls + xai] = acc[ls + xai] + d * a0
+            if xbi == xai + 2 {
+                acc[ls + xai + 1] = acc[ls + xai + 1] + d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - x0f)
+                acc[ls + xai + 1] = acc[ls + xai + 1] + d * (a1 - a0)
+                for xi in (xai + 2)..(xbi - 1) {
+                    acc[ls + xi] = acc[ls + xi] + d * s
+                }
+                let a2 = a1 + (xbi - xai - 3).to_f32() * s
+                acc[ls + xbi - 1] = acc[ls + xbi - 1] + d * (1.0 - a2 - am)
+            }
+            acc[ls + xbi] = acc[ls + xbi] + d * am
+        }
+        x = xnext
+    }
+}
+
+// Turns the path into a coverage bitmap stored in the atlas; returns its index.
+fn rasterize(p: Path, mut at: Atlas) -> u64 {
+    if p.lines.len() == 0 {
+        at.glyphs.push(Glyph { off: at.alpha.len(), w: 0, h: 0, left: 0, top: 0 })
+        return at.glyphs.len() - 1
+    }
+    let fx = std.f32.floor(p.minx) - 1.0
+    let fy = std.f32.floor(p.miny)
+    let w = (std.f32.ceil(p.maxx) - fx).to_u64() + 2
+    let h = (std.f32.ceil(p.maxy) - fy).to_u64() + 1
+    let acc: Vec<f32> = Vec.filled(w * h + 4, 0.0)
+    let n = p.lines.len() / 4
+    for i in 0..n {
+        let o = i * 4
+        acc_line(mut acc, w, h, p.lines[o] - fx, p.lines[o + 1] - fy, p.lines[o + 2] - fx, p.lines[o + 3] - fy)
+    }
+    let off = at.alpha.len()
+    for y in 0..h {
+        let s: f32 = 0.0
+        for x in 0..w {
+            s = s + acc[y * w + x]
+            let a = std.f32.min(std.f32.abs(s), 1.0)
+            at.alpha.push((a * 255.0 + 0.5).to_u64().to_u8())
+        }
+    }
+    at.glyphs.push(Glyph { off, w: w.to_i64(), h: h.to_i64(), left: fx.to_i64(), top: fy.to_i64() })
+    at.glyphs.len() - 1
+}
+
+// The Blood drop: a circle with a pointed top. Origin is the circle centre.
+fn drop_shape(mut p: Path, mut at: Atlas, radius: i64) -> u64 {
+    let r = radius.to_f32()
+    p.reset(1.0)
+    let n: u64 = 96
+    let px = r
+    let py: f32 = 0.0
+    for i in 1..=n {
+        let th = i.to_f32() * 6.2831853 / n.to_f32()
+        let sc = std.f32.sin_cos(th)
+        let qx = r * sc.1
+        let qy = r * sc.0
+        p.add(px, py, qx, qy)
+        px = qx
+        py = qy
+    }
+    let lx = 0.0 - 0.86 * r
+    let ly = 0.0 - 0.5 * r
+    let ty = 0.0 - 2.3 * r
+    let rx = 0.86 * r
+    p.add(lx, ly, 0.0, ty)
+    p.add(0.0, ty, rx, ly)
+    p.add(rx, ly, lx, ly)
+    rasterize(p, mut at)
+}

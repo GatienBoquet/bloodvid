@@ -1,0 +1,36 @@
+namespace bloodvid
+
+test "exp-golomb codes" {
+    let w = BitW.new(16)
+    w.ue(0)
+    w.ue(1)
+    w.ue(2)
+    w.ue(3)
+    w.align()
+    // 1 | 010 | 011 | 00100 -> 1010 0110 0100 0000
+    assert w.out.len() == 2
+    assert w.out.view_of()[0] == 0xA6
+    assert w.out.view_of()[1] == 0x40
+}
+
+test "emulation prevention inserts 03 after two zero bytes" {
+    let w = BitW.new(16)
+    w.put(0, 8)
+    w.put(0, 8)
+    w.put(1, 8)
+    assert w.out.len() == 4
+    assert w.out.view_of()[2] == 3
+    assert w.out.view_of()[3] == 1
+}
+
+test "a flat frame is tiny and a second identical frame is all skips" {
+    let rgb: Vec<u8> = Vec.filled(CW * 1920 * 3, 40u8)
+    let dirty: Vec<u8> = Vec.filled(MBW * MBH, 1u8)
+    let e = Enc.new()
+    e.frame(rgb, mut dirty, true)
+    e.frame(rgb, mut dirty, false)
+    // Only the top-left block has no neighbour to copy from.
+    assert e.n_pcm == 1
+    assert e.n_flat == MBW * MBH - 1
+    assert e.sizes[1] < 16
+}
