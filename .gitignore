@@ -6,3 +6,4 @@ dump.yuv
 *.obj
 *.exe
 *.pdb
+/bloodvid-compare

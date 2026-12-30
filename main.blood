@@ -20,8 +20,6 @@ pub const GREEN: u32 = 0x7ED394
 pub const AMBER: u32 = 0xF0BE6E
 pub const TRACK: u32 = 0x281E21
 
-pub const FRAMES: u64 = 900
-pub const SCENE_FRAMES: u64 = 180
 pub const MONO_ADV: f64 = 0.60205
 
 // Font files, looked up in the fonts directory (index = the `font` number of an item).
@@ -31,7 +29,7 @@ pub const FONT_MONO: str = "DejaVuSansMono.ttf"
 pub const FONT_MONOB: str = "DejaVuSansMono-Bold.ttf"
 
 // kind: 0 text, 1 rounded box, 2 drop
-// mode: 0 wipe right, 1 wipe down, 2 typed, 3 drawn by hand
+// mode: 0 wipe right, 1 wipe down, 2 typed, 3 drawn by hand (counters), 4 wipe right at constant speed
 // anchor: 0 left, 1 centre, 2 right
 pub struct Item {
     scene: u64,
@@ -149,14 +147,25 @@ fn bullet(mut v: Vec<Item>, y: i64, t: f64, s: str) {
     txt(mut v, 4, 1, 40, 116, y, 0, WHITE, t + 0.05, 0.4, s)
 }
 
+// A number that changes in place: `count` hidden text items (mode 3), shown one
+// after another every `every` frames from local frame `f0`, followed by a unit.
 @derive(Copy)
-pub struct Meta {
-    counter: u64,
+pub struct Counter {
+    scene: u64,
+    first: u64,
+    count: u64,
     unit: u64,
+    f0: u64,
+    every: u64,
+    x: i64,
+    y0: i64,
+    y1: i64,
+    gap: i64,
+    bg: u32,
 }
 
 // The whole video. Times are seconds from the start of each 6-second scene.
-fn build(mut v: Vec<Item>) -> Meta {
+fn build(mut v: Vec<Item>) -> Counter {
     // 1. Title
     chrome(mut v, 0, "01 / 05")
     blob(mut v, 0, 540, 590, 62, RED, 0.2, 0.5, 1)
@@ -260,7 +269,7 @@ fn build(mut v: Vec<Item>) -> Meta {
     blob(mut v, 4, 540, 1420, 34, RED, 4.6, 0.3, 1)
     txt(mut v, 4, 0, 96, 540, 1470, 1, WHITE, 4.75, 0.45, "blood-lang.org")
     txt(mut v, 4, 2, 36, 540, 1610, 1, GREY, 5.05, 0.35, "github.com/anomalyco/blood")
-    Meta { counter, unit }
+    Counter { scene: 3, first: counter, count: 13, unit, f0: 39, every: 2, x: 104, y0: 690, y1: 834, gap: 26, bg: CARD }
 }
 
 // Measures and rasterises every text item that uses one font file.
@@ -330,7 +339,7 @@ fn step_item(mut cv: Canvas, at: Atlas, places: Vec<Place>, mut it: Item, t: f64
             cur = it.bx + std.f64.round(k * it.step).to_i64()
         } else {
             let q = 1.0 - p
-            let e = 1.0 - q * q * q
+            let e = if it.mode == 4 { p } else { 1.0 - q * q * q }
             let span = if it.mode == 1 { it.h } else { it.w }
             let org = if it.mode == 1 { it.by } else { it.bx }
             cur = org + std.f64.round(e * span.to_f64()).to_i64()
@@ -373,105 +382,120 @@ fn ms(a: u64, b: u64) -> str {
     "${us / 1000}.${(us % 1000) / 100}${(us % 100) / 10} ms"
 }
 
+// Lays out, draws and encodes a video. `starts` holds the first frame of each
+// scene and `total` the number of frames (30 per second).
+pub fn render(mut items: Vec<Item>, starts: [u64], total: u64, counters: [Counter], out: str, fonts: str, dump: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, text.font.Error } {
+    let t_start = std.perf.now_ns()
+    let at = Atlas { alpha: [], glyphs: [], index: Map.new() }
+    let places: Vec<Place> = []
+    let paths = [FONT_BOLD, FONT_MED, FONT_MONO, FONT_MONOB]
+    for f in 0..4u64 {
+        let font_path = std.path.join(fonts, paths[f])
+        if !std.sys.Fs.exists(font_path)? {
+            std.sys.Stdio.eprintln("bloodvid: font not found: $font_path")
+            std.sys.Stdio.eprintln("run from the repository root, or pass the fonts directory: bloodvid OUT.mp4 FONTS_DIR")
+            return
+        }
+        let bytes = std.sys.Fs.read(font_path)?
+        layout(mut items, mut at, mut places, f, bytes)?
+    }
+    let path = Path.new()
+    let shapes: Map<i64, u64> = Map.new()
+    for i in 0..items.len() {
+        if items[i].kind == 2 {
+            let r = items[i].r
+            let gi = if shapes.lookup(r) is .Some(k) { k } else {
+                let k = drop_shape(mut path, mut at, r)
+                shapes.insert(r, k)
+                k
+            }
+            let g = at.glyphs[gi]
+            items[i].g = gi
+            items[i].bx = items[i].x + g.left
+            items[i].by = items[i].y + g.top
+            items[i].w = g.w
+            items[i].h = g.h
+        } else {
+            items[i].bx = items[i].x
+            items[i].by = items[i].y
+        }
+        if items[i].kind == 0 && items[i].x + items[i].w > 1024 {
+            std.sys.Stdio.eprintln("too wide: ${items[i].text} ends at ${items[i].x + items[i].w}")
+        }
+    }
+    let widths: Vec<i64> = []
+    for c in counters {
+        let maxw: i64 = 0
+        for i in c.first..(c.first + c.count) {
+            if items[i].w > maxw { maxw = items[i].w }
+        }
+        items[c.unit].x = c.x + maxw + c.gap
+        items[c.unit].bx = items[c.unit].x
+        widths.push(maxw)
+    }
+
+    let bg = make_bg()
+    let cv = Canvas { rgb: Vec.filled(CW * 1920 * 3, 0u8), dirty: Vec.filled(MBW * MBH, 0u8) }
+    let enc = Enc.new()
+    let t_ready = std.perf.now_ns()
+
+    let bar: i64 = 60
+    let sc: u64 = 0
+    for f in 0..total {
+        if sc + 1 < starts.len() && f == starts[sc + 1] { sc = sc + 1 }
+        let lf = f - starts[sc]
+        let idr = lf == 0
+        if idr {
+            cv.rgb.copy_from_slice(0, bg, 0, bg.len())
+            bar = 60
+        }
+        let t = lf.to_f64() / 30.0
+        for i in 0..items.len() {
+            if items[i].scene == sc && items[i].mode != 3 {
+                step_item(mut cv, at, places, mut items[i], t)
+            }
+        }
+        for ci in 0..counters.len() {
+            let c = counters[ci]
+            if sc == c.scene && lf >= c.f0 && (lf - c.f0) % c.every == 0 && (lf - c.f0) / c.every < c.count {
+                cv.fill(c.x - 4, c.y0, c.x + widths[ci] + 4, c.y1, c.bg)
+                draw_item(mut cv, at, places, items[c.first + (lf - c.f0) / c.every], 0 - BIG, 0 - BIG, BIG, BIG)
+            }
+        }
+        let nb = 60 + ((960 * (f + 1)) / total).to_i64()
+        cv.fill(bar, 1840, nb, 1846, RED)
+        bar = nb
+        enc.frame(cv.rgb, mut cv.dirty, idr)
+        if f == dump {
+            let raw = std.bytes.Bytes.with_capacity(CW * 1920 * 2)
+            raw.push_bytes(enc.yp)
+            raw.push_bytes(enc.up)
+            raw.push_bytes(enc.vp)
+            std.sys.Fs.write("dump.yuv", std.bytes.Bytes.into_vec(move raw))?
+        }
+    }
+    let t_enc = std.perf.now_ns()
+
+    let n_pcm = enc.n_pcm
+    let n_flat = enc.n_flat
+    let max_frame = enc.max_frame
+    let file = Enc.mp4(move enc, 30, 1080, 1920)
+    let size = file.len()
+    std.sys.Fs.write(out, file)?
+    let t_end = std.perf.now_ns()
+    std.sys.Stdio.eprintln("setup ${ms(t_start, t_ready)} | draw+encode ${ms(t_ready, t_enc)} | mux+write ${ms(t_enc, t_end)} | total ${ms(t_start, t_end)}")
+    std.sys.Stdio.eprintln("frames $total | bytes $size | raw blocks $n_pcm | flat blocks $n_flat | largest frame $max_frame | glyphs ${at.glyphs.len()}")
+}
+
 pub fn main() fails { std.sys.IoError, text.font.Error } {
     provide { std.sys.Host } {
-        let t_start = std.perf.now_ns()
         let args = std.os.args()
         let out = if args.len() > 0 { args[0].clone() } else { "blood-language-30s.mp4" }
         let fonts = if args.len() > 1 { args[1].clone() } else { "fonts" }
         // Debug: a third argument N also writes frame N as raw YUV to dump.yuv.
         let dump: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 99999 } else { 99999 }
-
         let items: Vec<Item> = []
-        let meta = build(mut items)
-        let at = Atlas { alpha: [], glyphs: [], index: Map.new() }
-        let places: Vec<Place> = []
-        let paths = [FONT_BOLD, FONT_MED, FONT_MONO, FONT_MONOB]
-        for f in 0..4u64 {
-            let font_path = std.path.join(fonts, paths[f])
-            if !std.sys.Fs.exists(font_path)? {
-                std.sys.Stdio.eprintln("bloodvid: font not found: $font_path")
-                std.sys.Stdio.eprintln("run from the repository root, or pass the fonts directory: bloodvid OUT.mp4 FONTS_DIR")
-                return
-            }
-            let bytes = std.sys.Fs.read(font_path)?
-            layout(mut items, mut at, mut places, f, bytes)?
-        }
-        let path = Path.new()
-        let shapes: Map<i64, u64> = Map.new()
-        let maxw: i64 = 0
-        for i in 0..items.len() {
-            if items[i].kind == 2 {
-                let r = items[i].r
-                let gi = if shapes.lookup(r) is .Some(k) { k } else {
-                    let k = drop_shape(mut path, mut at, r)
-                    shapes.insert(r, k)
-                    k
-                }
-                let g = at.glyphs[gi]
-                items[i].g = gi
-                items[i].bx = items[i].x + g.left
-                items[i].by = items[i].y + g.top
-                items[i].w = g.w
-                items[i].h = g.h
-            } else {
-                items[i].bx = items[i].x
-                items[i].by = items[i].y
-            }
-            if items[i].mode == 3 && items[i].w > maxw { maxw = items[i].w }
-            if items[i].kind == 0 && items[i].x + items[i].w > 1024 {
-                std.sys.Stdio.eprintln("too wide: ${items[i].text} ends at ${items[i].x + items[i].w}")
-            }
-        }
-        items[meta.unit].x = 104 + maxw + 26
-        items[meta.unit].bx = items[meta.unit].x
-
-        let bg = make_bg()
-        let cv = Canvas { rgb: Vec.filled(CW * 1920 * 3, 0u8), dirty: Vec.filled(MBW * MBH, 0u8) }
-        let enc = Enc.new()
-        let t_ready = std.perf.now_ns()
-
-        let bar: i64 = 60
-        for f in 0..FRAMES {
-            let sc = f / SCENE_FRAMES
-            let lf = f % SCENE_FRAMES
-            let idr = lf == 0
-            if idr {
-                cv.rgb.copy_from_slice(0, bg, 0, bg.len())
-                bar = 60
-            }
-            let t = lf.to_f64() / 30.0
-            for i in 0..items.len() {
-                if items[i].scene == sc && items[i].mode != 3 {
-                    step_item(mut cv, at, places, mut items[i], t)
-                }
-            }
-            if sc == 3 && lf >= 39 && lf <= 63 && (lf - 39) % 2 == 0 {
-                cv.fill(100, 690, 104 + maxw + 4, 834, CARD)
-                draw_item(mut cv, at, places, items[meta.counter + (lf - 39) / 2], 0 - BIG, 0 - BIG, BIG, BIG)
-            }
-            let nb = 60 + ((960 * (f + 1)) / FRAMES).to_i64()
-            cv.fill(bar, 1840, nb, 1846, RED)
-            bar = nb
-            enc.frame(cv.rgb, mut cv.dirty, idr)
-            if f == dump {
-                let raw = std.bytes.Bytes.with_capacity(CW * 1920 * 2)
-                raw.push_bytes(enc.yp)
-                raw.push_bytes(enc.up)
-                raw.push_bytes(enc.vp)
-                std.sys.Fs.write("dump.yuv", std.bytes.Bytes.into_vec(move raw))?
-            }
-        }
-        let t_enc = std.perf.now_ns()
-
-        let n_pcm = enc.n_pcm
-        let n_flat = enc.n_flat
-        let max_frame = enc.max_frame
-        let file = Enc.mp4(move enc, 30, 1080, 1920)
-        let size = file.len()
-        std.sys.Fs.write(out, file)?
-        let t_end = std.perf.now_ns()
-        std.sys.Stdio.eprintln("setup ${ms(t_start, t_ready)} | draw+encode ${ms(t_ready, t_enc)} | mux+write ${ms(t_enc, t_end)} | total ${ms(t_start, t_end)}")
-        std.sys.Stdio.eprintln("frames $FRAMES | bytes $size | raw blocks $n_pcm | flat blocks $n_flat | largest frame $max_frame | glyphs ${at.glyphs.len()}")
+        let counter = build(mut items)
+        render(mut items, [0, 180, 360, 540, 720], 900, [counter], out, fonts, dump)?
     }
 }

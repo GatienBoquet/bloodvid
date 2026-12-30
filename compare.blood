@@ -1,0 +1,84 @@
+namespace bloodvid
+
+// A second video made with the same engine: a real-time race between the
+// Python + Pillow + ffmpeg pipeline (9.09 s) and bloodvid (0.09 s).
+//
+// usage: bloodvid-compare [OUT.mp4] [FONTS_DIR]
+
+fn cmp_row(mut v: Vec<Item>, y: i64, t: f64, label: str, a: str, b: str) {
+    card(mut v, 1, 60, y, 960, 110, 24, CARD, LINE, 2, t, 0.3)
+    txt(mut v, 1, 1, 32, 96, y + 35, 0, GREY, t + 0.3, 0.25, label)
+    txt(mut v, 1, 1, 32, 330, y + 35, 0, WHITE, t + 0.4, 0.3, a)
+    txt(mut v, 1, 1, 32, 690, y + 35, 0, RED, t + 0.5, 0.3, b)
+}
+
+fn build_compare(mut v: Vec<Item>) -> Vec<Counter> {
+    // 1. The race, in real time (12 s)
+    chrome(mut v, 0, "01 / 02")
+    txt(mut v, 0, 3, 32, 60, 250, 0, RED, 0.2, 0.3, "RENDER RACE")
+    txt(mut v, 0, 0, 92, 60, 310, 0, WHITE, 0.35, 0.4, "Same video,")
+    txt(mut v, 0, 0, 92, 60, 410, 0, WHITE, 0.5, 0.4, "two pipelines.")
+    txt(mut v, 0, 1, 36, 60, 530, 0, GREY, 0.7, 0.4, "900 frames \u{00B7} 1080\u{00D7}1920 \u{00B7} 30 seconds")
+
+    card(mut v, 0, 60, 620, 960, 410, 28, CARD, LINE, 2, 0.8, 0.35)
+    txt(mut v, 0, 1, 44, 104, 650, 0, WHITE, 1.2, 0.25, "Asking Claude")
+    txt(mut v, 0, 2, 28, 104, 714, 0, GREY, 1.3, 0.2, "it writes Python + Pillow + ffmpeg")
+    card(mut v, 0, 104, 950, 872, 36, 8, TRACK, TRACK, 0, 1.25, 0.2)
+    v.push(Item { scene: 0, kind: 1, x: 104, y: 950, w: 872, h: 36, r: 8, col: DIM, col2: DIM, t0: 1.5, dur: 9.09, mode: 4, ..Item.blank() })
+    let py = v.len()
+    for j in 0..=90u64 {
+        v.push(Item { scene: 0, kind: 0, font: 0, size: 150, x: 104, y: 760, col: WHITE, mode: 3, text: "${j / 10}.${j % 10}0", ..Item.blank() })
+    }
+    v.push(Item { scene: 0, kind: 0, font: 0, size: 150, x: 104, y: 760, col: WHITE, mode: 3, text: "9.09", ..Item.blank() })
+    let py_unit = v.len()
+    txt(mut v, 0, 0, 150, 104, 760, 0, WHITE, 1.5, 0.0, "s")
+    txt(mut v, 0, 2, 30, 976, 660, 2, GREEN, 10.6, 0.0, "done")
+
+    card(mut v, 0, 60, 1070, 960, 410, 28, CARD, LINE, 2, 0.85, 0.35)
+    txt(mut v, 0, 1, 44, 104, 1100, 0, WHITE, 1.25, 0.25, "bloodvid")
+    txt(mut v, 0, 2, 28, 104, 1164, 0, GREY, 1.3, 0.2, "one Blood program, no ffmpeg")
+    card(mut v, 0, 104, 1400, 872, 36, 8, TRACK, TRACK, 0, 1.25, 0.2)
+    v.push(Item { scene: 0, kind: 1, x: 104, y: 1400, w: 872, h: 36, r: 8, col: RED, col2: RED, t0: 1.5, dur: 0.09, mode: 4, ..Item.blank() })
+    let bl = v.len()
+    v.push(Item { scene: 0, kind: 0, font: 0, size: 150, x: 104, y: 1210, col: RED, mode: 3, text: "0.09", ..Item.blank() })
+    let bl_unit = v.len()
+    txt(mut v, 0, 0, 150, 104, 1210, 0, RED, 1.6, 0.0, "s")
+    txt(mut v, 0, 2, 30, 976, 1110, 2, GREEN, 1.6, 0.0, "done")
+
+    txt(mut v, 0, 1, 34, 60, 1516, 0, DIM, 1.3, 0.3, "Both bars move in real time.")
+    txt(mut v, 0, 0, 96, 540, 1590, 1, RED, 10.75, 0.5, "about 100\u{00D7} faster")
+
+    // 2. What changed, and what it costs (7 s)
+    chrome(mut v, 1, "02 / 02")
+    txt(mut v, 1, 3, 32, 60, 250, 0, RED, 0.2, 0.3, "THE FINE PRINT")
+    txt(mut v, 1, 0, 92, 60, 310, 0, WHITE, 0.35, 0.45, "What changed")
+    txt(mut v, 1, 2, 28, 330, 520, 0, GREY, 0.9, 0.25, "Python + ffmpeg")
+    txt(mut v, 1, 2, 28, 690, 520, 0, RED, 1.0, 0.25, "bloodvid")
+    cmp_row(mut v, 580, 1.2, "Draws", "every frame, in full", "only what changed")
+    cmp_row(mut v, 710, 1.8, "Encodes", "x264, via ffmpeg", "its own encoder")
+    cmp_row(mut v, 840, 2.4, "Per frame", "10.1 ms", "0.1 ms")
+    cmp_row(mut v, 970, 3.0, "File size", "1.2 MB", "5.5 MB, lossless")
+    txt(mut v, 1, 1, 34, 60, 1150, 0, GREY, 4.1, 0.4, "Medians of 3 and 21 runs on the same 2-core machine.")
+    txt(mut v, 1, 1, 34, 60, 1204, 0, GREY, 4.3, 0.4, "The gain is the method as much as the language.")
+    txt(mut v, 1, 1, 34, 60, 1258, 0, GREY, 4.5, 0.4, "Wipes replace fades. Claude wrote both programs.")
+    blob(mut v, 1, 540, 1500, 34, RED, 5.0, 0.3, 1)
+    txt(mut v, 1, 2, 36, 540, 1570, 1, WHITE, 5.2, 0.35, "github.com/GatienBoquet/bloodvid")
+
+    let cs: Vec<Counter> = []
+    cs.push(Counter { scene: 0, first: py, count: 92, unit: py_unit, f0: 45, every: 3, x: 104, y0: 790, y1: 908, gap: 20, bg: CARD })
+    cs.push(Counter { scene: 0, first: bl, count: 1, unit: bl_unit, f0: 48, every: 1, x: 104, y0: 1240, y1: 1358, gap: 20, bg: CARD })
+    cs
+}
+
+namespace bloodvid.compare
+
+pub fn main() fails { std.sys.IoError, text.font.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out = if args.len() > 0 { args[0].clone() } else { "render-race.mp4" }
+        let fonts = if args.len() > 1 { args[1].clone() } else { "fonts" }
+        let items: Vec<bloodvid.Item> = []
+        let counters = bloodvid.build_compare(mut items)
+        bloodvid.render(mut items, [0, 360], 570, counters, out, fonts, 99999)?
+    }
+}

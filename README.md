@@ -6,7 +6,10 @@ It renders 900 frames at 1080×1920 in about **90 ms**.
 
 ![Five frames from the video](docs/preview.jpg)
 
-The finished video is in [`demo/blood-language-30s.mp4`](demo/blood-language-30s.mp4).
+The repository holds two finished videos:
+
+- [`demo/blood-language-30s.mp4`](demo/blood-language-30s.mp4): a 30-second explainer on the Blood language
+- [`demo/render-race.mp4`](demo/render-race.mp4): a 19-second real-time race between bloodvid and a Python + ffmpeg pipeline
 
 ## Install
 
@@ -34,11 +37,18 @@ Run `./bloodvid` from the repository root so it finds the `fonts` folder, or pas
 ./bloodvid my-video.mp4 /path/to/bloodvid/fonts
 ```
 
+To build the second video, the render race:
+
+```sh
+blood build bloodvid.compare.main -o ./bloodvid-compare
+./bloodvid-compare race.mp4
+```
+
 To check your setup, run `blood test`.
 
 ## Make your own video
 
-The whole video is described in the `build` function of [`main.blood`](main.blood). Each line places one item and says when it appears, in seconds from the start of its 6-second scene:
+Each video is described by one build function: `build` in [`main.blood`](main.blood) for the explainer, `build_compare` in [`compare.blood`](compare.blood) for the race. Each line places one item and says when it appears, in seconds from the start of its scene:
 
 ```rust
 txt(mut v, 1, 0, 92, 60, 310, 0, WHITE, 0.35, 0.45, "One owner.")
@@ -57,7 +67,14 @@ Edit, then rebuild and rerun. A rebuild takes about 2 seconds.
 
 If a line of text runs past the right margin, the program prints `too wide:` with the text.
 
-If you use a coding agent, [`skills/bloodvid/SKILL.md`](skills/bloodvid/SKILL.md) tells it how to edit the scenes.
+For a new video, copy the shape of `compare.blood`: a build function, then a `main` that passes the items, the scene start frames and the frame count to `render`.
+
+## Use it from a coding agent
+
+Two skills are included:
+
+- [`skills/bloodvid/SKILL.md`](skills/bloodvid/SKILL.md) tells an agent working in this repository how to write and check scenes.
+- [`skills/bloodvid-video/SKILL.md`](skills/bloodvid-video/SKILL.md) is for an agent that starts without the repository: when to use bloodvid, how to install Blood (including in a cloud workspace), clone, build and verify. Add it to your agent's skills so it reaches for bloodvid when you ask for a short motion-graphics video.
 
 ## How it is fast
 
@@ -93,8 +110,8 @@ That is about 100 times faster. Three things to know before quoting the number:
 
 ## Limits
 
-- The layout is fixed at 1080×1920, 30 fps, five 6-second scenes. Changing it means editing constants in the source.
-- Items can appear (wipe, type, pop) but cannot fade, move or disappear within a scene.
+- The frame is fixed at 1080×1920, 30 fps. Scene count and lengths are free.
+- Items can appear (wipe, type, pop) and numbers can count in place, but nothing can fade, move or disappear within a scene.
 - There is no audio.
 - Fonts must be TrueType (`.ttf`) with `glyf` outlines. Blood's font package does not read OpenType/CFF outlines yet.
 - The stream uses raw (I_PCM) blocks. They are part of the H.264 standard but uncommon. The demo was checked with ffmpeg and Chromium, and not yet on phones or after upload to social platforms.
@@ -104,7 +121,8 @@ That is about 100 times faster. Three things to know before quoting the number:
 
 | File | Role |
 |---|---|
-| `main.blood` | the scenes, the animation engine and the main loop |
+| `main.blood` | the explainer's scenes, the animation engine and `render` |
+| `compare.blood` | the render-race video |
 | `h264.blood` | bit writer, H.264 headers, block selection, MP4 container |
 | `raster.blood` | canvas, rounded boxes, anti-aliased glyph rasteriser |
 | `h264_tests.blood` | tests for the encoder |
