@@ -29,7 +29,7 @@ blood build bloodvid.main -o ./bloodvid
 ./bloodvid my-video.mp4
 ```
 
-The project pins Blood 0.0.28. If you have another version, `blood` offers to download the pinned one.
+The project pins Blood 0.0.30. If you have another version, `blood` offers to download the pinned one.
 
 Run `./bloodvid` from the repository root so it finds the `fonts` folder, or pass the folder yourself:
 
@@ -115,7 +115,7 @@ That is about 100 times faster. Three things to know before quoting the number:
 - There is no audio.
 - Fonts must be TrueType (`.ttf`) with `glyf` outlines. Blood's font package does not read OpenType/CFF outlines yet.
 - The stream uses raw (I_PCM) blocks. They are part of the H.264 standard but uncommon. The demo was checked with ffmpeg and Chromium, and not yet on phones or after upload to social platforms.
-- Blood is early pre-alpha and its syntax will change. This code targets Blood 0.0.28.
+- Blood is early pre-alpha and its syntax will change. This code targets Blood 0.0.30.
 
 ## Files
 
