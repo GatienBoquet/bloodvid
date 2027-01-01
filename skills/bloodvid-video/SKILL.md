@@ -31,7 +31,7 @@ In a cloud workspace `blood-lang.org` is often not reachable. Install from the G
 
 ```sh
 mkdir -p ~/blood-dl && cd ~/blood-dl
-V=0.0.28
+V=0.0.30
 curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v$V/blood-$V-linux-x86_64.tar.gz
 curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v$V/SHA256SUMS.txt
 curl -fsSL -o install.sh https://raw.githubusercontent.com/anomalyco/blood/v$V/tools/install/install.sh
